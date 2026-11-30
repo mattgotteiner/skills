@@ -87,37 +87,6 @@ On Windows, nested Python subprocesses should resolve Azure CLI with
 `shutil.which("az.cmd")` or `shutil.which("az.exe")` rather than assuming that
 `subprocess.run(["az", ...])` resolves a command shim.
 
-## Git worktrees
-
-azd 1.37.3 and later reject a `.azure` directory, or an environment directory
-inside it, that is a symbolic link. Linked Git worktrees therefore cannot share
-the main checkout's `.azure` by linking. Instead, when `--cwd` is inside an azd
-project in a linked worktree, `azd`, `shell`, and `exec` modes sync
-environments with `<main-checkout>/.azure`:
-
-1. Before the command, environments are copied from the main checkout into a
-   real `<worktree>/.azure`. When that directory does not exist yet, the main
-   `config.json` is also copied; afterward each worktree keeps its own default
-   environment.
-2. After the command, even when it fails, environments changed in the worktree
-   are copied back to the main checkout.
-
-The last-synced hash of each environment is stored in the worktree's private
-Git directory (`az-azd-worktree-sync.json`). If an environment changed in both
-places, the wrapper keeps both copies and prints a warning. Inspect and
-resolve conflicts with the `worktree-sync` mode, which needs no `--tenant`:
-
-```powershell
-python $script --profile contoso-dev-session1 worktree-sync status
-python $script --profile contoso-dev-session1 worktree-sync push --force  # worktree copy wins
-python $script --profile contoso-dev-session1 worktree-sync pull --force  # main copy wins
-```
-
-Pass `--no-worktree-sync` to keep a worktree's environments local, for example
-for a different tenant. Deleting an environment in a worktree does not delete
-it from the main checkout. Raw `azd` outside the wrapper does not sync; run
-`worktree-sync pull` and `push` around it.
-
 ## Isolation and persistence
 
 The wrapper sets `AZURE_CONFIG_DIR` and `AZD_CONFIG_DIR` to separate directories

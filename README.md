@@ -20,6 +20,7 @@ skills/
     az-azd.py
   azd-worktree/
     SKILL.md
+    azd-worktree-sync.py
 ```
 
 This distribution contains skill instructions and runtime scripts only.
