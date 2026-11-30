@@ -9,11 +9,15 @@ Run az and azd with isolated per-session state and browser-based interactive aut
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -440,6 +444,224 @@ def ensure_shell_auth(args: argparse.Namespace, child_env: dict[str, str]) -> in
     return None
 
 
+@dataclass(frozen=True)
+class WorktreeAzure:
+    worktree_azure: Path
+    main_azure: Path
+    state_file: Path
+
+
+SYNC_STATE_FILE_NAME = "az-azd-worktree-sync.json"
+
+
+def git_output(cwd: Path, *arguments: str) -> str | None:
+    try:
+        completed = subprocess.run(["git", *arguments], cwd=cwd, check=False, capture_output=True, text=True)
+    except FileNotFoundError:
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip()
+
+
+def find_worktree_azure(cwd: Path) -> WorktreeAzure | None:
+    """Return the worktree and main-checkout .azure paths when cwd is in a linked Git worktree."""
+    toplevel = git_output(cwd, "rev-parse", "--show-toplevel")
+    git_dir = git_output(cwd, "rev-parse", "--path-format=absolute", "--git-dir")
+    common_dir = git_output(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not toplevel or not git_dir or not common_dir:
+        return None
+    if Path(git_dir).resolve() == Path(common_dir).resolve():
+        return None
+    worktree_list = git_output(cwd, "worktree", "list", "--porcelain") or ""
+    main_root_line = next((line for line in worktree_list.splitlines() if line.startswith("worktree ")), None)
+    if main_root_line is None:
+        return None
+    main_root = Path(main_root_line[len("worktree ") :]).resolve()
+    worktree_root = Path(toplevel).resolve()
+    if main_root == worktree_root:
+        return None
+
+    # azd keeps .azure next to azure.yaml, which may be in a subdirectory of the repo.
+    project_dir = cwd.resolve()
+    while not (project_dir / "azure.yaml").exists() and not (project_dir / "azure.yml").exists():
+        if project_dir == worktree_root or project_dir.parent == project_dir:
+            return None
+        project_dir = project_dir.parent
+    relative_project = project_dir.relative_to(worktree_root)
+    return WorktreeAzure(
+        worktree_azure=project_dir / ".azure",
+        main_azure=main_root / relative_project / ".azure",
+        state_file=Path(git_dir) / SYNC_STATE_FILE_NAME,
+    )
+
+
+def hash_environment(directory: Path) -> str | None:
+    if not directory.is_dir():
+        return None
+    digest = hashlib.sha256()
+    for path in sorted(p for p in directory.rglob("*") if p.is_file() and not p.name.endswith(".lock")):
+        digest.update(path.relative_to(directory).as_posix().encode())
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def environment_names(azure_dir: Path) -> set[str]:
+    if not azure_dir.is_dir():
+        return set()
+    return {p.name for p in azure_dir.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")}
+
+
+def replace_environment(source: Path, destination: Path) -> None:
+    """Copy an environment directory as real files, swapping it into place to avoid partial copies."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    shutil.copytree(source, temporary, ignore=shutil.ignore_patterns("*.lock"))
+    backup = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.old")
+    if destination.exists():
+        destination.rename(backup)
+    temporary.rename(destination)
+    shutil.rmtree(backup, ignore_errors=True)
+
+
+def load_sync_state(state_file: Path) -> dict[str, str]:
+    try:
+        return json.loads(state_file.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_sync_state(state_file: Path, state: dict[str, str]) -> None:
+    state_file.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+
+
+def check_no_symlinked_azure(wt: WorktreeAzure) -> bool:
+    if wt.worktree_azure.is_symlink():
+        print(
+            f"{wt.worktree_azure} is a symbolic link, which azd rejects. Remove the link (not its target) "
+            "so the worktree can use a synced local copy.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def worktree_pull(wt: WorktreeAzure) -> None:
+    """Copy environments from the main checkout into the worktree unless the worktree has unpushed changes."""
+    if not check_no_symlinked_azure(wt):
+        return
+    if not wt.main_azure.is_dir():
+        return
+    state = load_sync_state(wt.state_file)
+    if not wt.worktree_azure.exists():
+        wt.worktree_azure.mkdir(parents=True)
+        main_config = wt.main_azure / "config.json"
+        if main_config.is_file():
+            shutil.copy2(main_config, wt.worktree_azure / "config.json")
+    for name in sorted(environment_names(wt.main_azure)):
+        main_hash = hash_environment(wt.main_azure / name)
+        local_hash = hash_environment(wt.worktree_azure / name)
+        base_hash = state.get(name)
+        if main_hash == local_hash:
+            state[name] = main_hash
+        elif local_hash is None or local_hash == base_hash:
+            replace_environment(wt.main_azure / name, wt.worktree_azure / name)
+            state[name] = main_hash
+            print(f"az-azd: pulled azd environment '{name}' from {wt.main_azure}", file=sys.stderr)
+        elif main_hash != base_hash:
+            print(
+                f"az-azd: azd environment '{name}' changed in both this worktree and {wt.main_azure}; "
+                "keeping the worktree copy. Resolve with 'worktree-sync pull --force' or 'worktree-sync push --force'.",
+                file=sys.stderr,
+            )
+    save_sync_state(wt.state_file, state)
+
+
+def worktree_push(wt: WorktreeAzure, force: bool = False) -> None:
+    """Copy changed worktree environments back to the main checkout unless the main copy changed meanwhile."""
+    if not check_no_symlinked_azure(wt):
+        return
+    state = load_sync_state(wt.state_file)
+    for name in sorted(environment_names(wt.worktree_azure)):
+        local_hash = hash_environment(wt.worktree_azure / name)
+        main_hash = hash_environment(wt.main_azure / name)
+        base_hash = state.get(name)
+        if local_hash == main_hash:
+            state[name] = local_hash
+        elif force or main_hash is None or main_hash == base_hash:
+            replace_environment(wt.worktree_azure / name, wt.main_azure / name)
+            state[name] = local_hash
+            print(f"az-azd: pushed azd environment '{name}' to {wt.main_azure}", file=sys.stderr)
+        else:
+            print(
+                f"az-azd: azd environment '{name}' in {wt.main_azure} changed since this worktree last synced; "
+                "not overwriting it. Use 'worktree-sync push --force' to overwrite or 'worktree-sync pull --force' to discard local changes.",
+                file=sys.stderr,
+            )
+    save_sync_state(wt.state_file, state)
+
+
+def worktree_force_pull(wt: WorktreeAzure) -> None:
+    if not check_no_symlinked_azure(wt):
+        return
+    state = load_sync_state(wt.state_file)
+    for name in sorted(environment_names(wt.main_azure)):
+        replace_environment(wt.main_azure / name, wt.worktree_azure / name)
+        state[name] = hash_environment(wt.main_azure / name)
+        print(f"az-azd: pulled azd environment '{name}' from {wt.main_azure}", file=sys.stderr)
+    save_sync_state(wt.state_file, state)
+
+
+def worktree_status(wt: WorktreeAzure) -> None:
+    state = load_sync_state(wt.state_file)
+    print(f"worktree .azure: {wt.worktree_azure}")
+    print(f"main .azure:     {wt.main_azure}")
+    for name in sorted(environment_names(wt.worktree_azure) | environment_names(wt.main_azure)):
+        local_hash = hash_environment(wt.worktree_azure / name)
+        main_hash = hash_environment(wt.main_azure / name)
+        base_hash = state.get(name)
+        if local_hash == main_hash:
+            status = "in sync"
+        elif main_hash is None:
+            status = "only in worktree (will push)"
+        elif local_hash is None:
+            status = "only in main (will pull)"
+        elif local_hash == base_hash:
+            status = "main changed (will pull)"
+        elif main_hash == base_hash:
+            status = "worktree changed (will push)"
+        else:
+            status = "conflict: changed in both"
+        print(f"  {name}: {status}")
+
+
+def run_worktree_sync(args: argparse.Namespace) -> int:
+    wt = find_worktree_azure(args.cwd)
+    if wt is None:
+        print(f"{args.cwd} is not inside an azd project in a linked Git worktree; nothing to sync.")
+        return 0
+    if args.action == "status":
+        worktree_status(wt)
+    elif args.action == "pull":
+        worktree_force_pull(wt) if args.force else worktree_pull(wt)
+    elif args.action == "push":
+        worktree_push(wt, force=args.force)
+    return 0
+
+
+def with_worktree_sync(args: argparse.Namespace, run: Callable[[], int]) -> int:
+    wt = None if args.no_worktree_sync else find_worktree_azure(args.cwd)
+    if wt is None:
+        return run()
+    worktree_pull(wt)
+    try:
+        return run()
+    finally:
+        worktree_push(wt)
+
+
 def run_shell(args: argparse.Namespace, child_env: dict[str, str]) -> int:
     maybe_disable_wam(child_env, args.cwd, args.disable_wam)
     shell = pick_shell(args.shell_path)
@@ -517,6 +739,11 @@ def parse_args() -> argparse.Namespace:
         help="Deprecated compatibility spelling; inherited Azure state is cleaned by default.",
     )
     parser.set_defaults(inherit_azure_env=False)
+    parser.add_argument(
+        "--no-worktree-sync",
+        action="store_true",
+        help="In a linked Git worktree, do not sync azd environments with the main checkout's .azure directory.",
+    )
     wam_group = parser.add_mutually_exclusive_group()
     wam_group.add_argument(
         "--disable-wam",
@@ -541,11 +768,19 @@ def parse_args() -> argparse.Namespace:
     az_parser.add_argument("az_args", nargs=argparse.REMAINDER, help="Arguments passed to az.")
     azd_parser = subparsers.add_parser("azd", help="Run azd inside the isolated environment.")
     azd_parser.add_argument("azd_args", nargs=argparse.REMAINDER, help="Arguments passed to azd.")
+    sync_parser = subparsers.add_parser(
+        "worktree-sync", help="Inspect or manually sync azd environments between a Git worktree and the main checkout."
+    )
+    sync_parser.add_argument("action", choices=("status", "pull", "push"))
+    sync_parser.add_argument("--force", action="store_true", help="Overwrite the destination even if both copies changed.")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.mode == "worktree-sync":
+        args.cwd = args.cwd.resolve()
+        return run_worktree_sync(args)
     if not args.tenant:
         print(
             "ERROR: --tenant is required. Always specify a tenant ID so az-azd uses the correct "
@@ -565,13 +800,15 @@ def main() -> int:
         print_summary(paths, args.tenant, args.environment)
         return 0
     if args.mode == "shell":
-        return run_shell(args, child_env)
+        return with_worktree_sync(args, lambda: run_shell(args, child_env))
     if args.mode == "exec":
-        return run_exec(args, child_env)
+        return with_worktree_sync(args, lambda: run_exec(args, child_env))
     if args.mode == "az":
         return run_wrapped_tool(args, child_env, "az", args.az_args)
     if args.mode == "azd":
-        return run_wrapped_tool(args, child_env, "azd", args.azd_args)
+        if is_auth_command("azd", args.azd_args):
+            return run_wrapped_tool(args, child_env, "azd", args.azd_args)
+        return with_worktree_sync(args, lambda: run_wrapped_tool(args, child_env, "azd", args.azd_args))
     raise ValueError(f"Unsupported mode: {args.mode}")
 
 

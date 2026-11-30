@@ -6,7 +6,7 @@ This repository currently contains these skills:
 | Skill | Purpose |
 | --- | --- |
 | [az-azd](skills/az-azd/SKILL.md) | Run Azure CLI and Azure Developer CLI with separate configuration and authentication profiles. |
-| [azd-worktree](skills/azd-worktree/SKILL.md) | Share Azure Developer CLI environment state between a linked Git worktree and its main checkout. |
+| [azd-worktree](skills/azd-worktree/SKILL.md) | Share Azure Developer CLI environments between linked Git worktrees and the main checkout. |
 
 ## Layout
 
@@ -20,7 +20,6 @@ skills/
     az-azd.py
   azd-worktree/
     SKILL.md
-    wire-azd-worktree.py
 ```
 
 This distribution contains skill instructions and runtime scripts only.
